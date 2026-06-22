@@ -6,7 +6,7 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "types": ["@webgpu/types"],
+    "types": ["@webgpu/types", "vite/client"],
     "skipLibCheck": true,
     "noEmit": true,
     "isolatedModules": true
