@@ -7,7 +7,9 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "types": ["@webgpu/types"],
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "noEmit": true,
+    "isolatedModules": true
   },
   "include": ["src", "tests"]
 }
