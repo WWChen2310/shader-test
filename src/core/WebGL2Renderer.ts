@@ -20,7 +20,9 @@ export class WebGL2Renderer implements Renderer {
   private gl!: WebGL2RenderingContext;
   private vao!: WebGLVertexArrayObject;
   private passes: PassState[] = [];
-  private uniformCache = new Map<string, WebGLUniformLocation | null>();
+  // Keyed by the program object itself — String(WebGLProgram) is identical for every
+  // program, so a string key would collide once there is more than one program.
+  private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   private channelTextures = new Map<number, WebGLTexture>();
 
   // Feedback (ping-pong) state — only used when an example declares a `buffer` source.
@@ -39,7 +41,9 @@ export class WebGL2Renderer implements Renderer {
   };
 
   async init(canvas: HTMLCanvasElement): Promise<void> {
-    const gl = canvas.getContext('webgl2');
+    // preserveDrawingBuffer keeps the canvas readable via readPixels/toDataURL after
+    // compositing — needed for screenshot/pixel-based tests in headless browsers.
+    const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 is not supported in this browser.');
     this.gl = gl;
     this.vao = gl.createVertexArray()!;
@@ -100,6 +104,21 @@ export class WebGL2Renderer implements Renderer {
     return shader;
   }
 
+  /** Cached uniform location lookup, scoped per program. */
+  private location(program: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let perProgram = this.uniformCache.get(program);
+    if (!perProgram) {
+      perProgram = new Map();
+      this.uniformCache.set(program, perProgram);
+    }
+    let loc = perProgram.get(name);
+    if (loc === undefined) {
+      loc = this.gl.getUniformLocation(program, name);
+      perProgram.set(name, loc);
+    }
+    return loc;
+  }
+
   setUniform(name: string, value: UniformValue): void {
     const { gl, passes } = this;
     if (!passes.length) return;
@@ -107,12 +126,7 @@ export class WebGL2Renderer implements Renderer {
     for (const { program } of passes) {
       gl.useProgram(program);
 
-      const cacheKey = `${program}:${name}`;
-      let loc = this.uniformCache.get(cacheKey);
-      if (loc === undefined) {
-        loc = gl.getUniformLocation(program, name);
-        this.uniformCache.set(cacheKey, loc);
-      }
+      const loc = this.location(program, name);
       if (!loc) continue;
 
       if (typeof value === 'boolean') {
@@ -189,12 +203,7 @@ export class WebGL2Renderer implements Renderer {
 
   private bindSampler(program: WebGLProgram, name: string, tex: WebGLTexture, unit: number): void {
     const { gl } = this;
-    const cacheKey = `${program}:${name}`;
-    let loc = this.uniformCache.get(cacheKey);
-    if (loc === undefined) {
-      loc = gl.getUniformLocation(program, name);
-      this.uniformCache.set(cacheKey, loc);
-    }
+    const loc = this.location(program, name);
     if (!loc) return;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -204,13 +213,7 @@ export class WebGL2Renderer implements Renderer {
   private bindChannels(program: WebGLProgram, baseUnit: number): void {
     const { gl } = this;
     this.channelTextures.forEach((tex, channel) => {
-      const name = `iChannel${channel}`;
-      const cacheKey = `${program}:${name}`;
-      let loc = this.uniformCache.get(cacheKey);
-      if (loc === undefined) {
-        loc = gl.getUniformLocation(program, name);
-        this.uniformCache.set(cacheKey, loc);
-      }
+      const loc = this.location(program, `iChannel${channel}`);
       if (!loc) return;
       const unit = baseUnit + channel;
       gl.activeTexture(gl.TEXTURE0 + unit);
