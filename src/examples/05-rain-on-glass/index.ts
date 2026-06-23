@@ -16,6 +16,7 @@ uniform float uFogRate;
 uniform float uDropRate;
 uniform float uWipeRadius;
 uniform float uGravity;
+uniform float uTrail;
 
 out vec4 fragColor;
 
@@ -67,6 +68,29 @@ float dropLayer(vec2 frag, float grid, float tScale, float rMin, float rMax, flo
   return result;
 }
 
+// A large drop deposited as a brief IMPULSE once per cell cycle, then left free for
+// the sim to slide it down (unlike dropLayer, which re-pins drops every frame).
+float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density) {
+  vec2 cellId = floor(frag / grid);
+  float result = 0.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 cid = cellId + vec2(float(i), float(j));
+      float cyc = iTime / period + hash21(cid + 2.3);
+      float fire = step(fract(cyc), 0.05); // brief deposit window
+      if (fire > 0.5 && hash21(cid + floor(cyc) * 17.0) < density) {
+        vec2 jit = vec2(hash21(cid + 11.0), hash21(cid + 23.0)) - 0.5;
+        vec2 center = (cid + 0.5 + jit * 0.6) * grid;
+        float radius = mix(rMin, rMax, hash21(cid + 41.0));
+        vec2 d = frag - center;
+        d.y *= mix(0.8, 1.25, hash21(cid + 59.0));
+        result = max(result, smoothstep(radius, radius * 0.2, length(d)));
+      }
+    }
+  }
+  return result;
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / iResolution;
   vec2 texel = 1.0 / iResolution;
@@ -77,6 +101,7 @@ void main() {
   vec4 prev = texture(iPrevious, uv);
   float water = prev.r;
   float vel = prev.g;
+  float clear = prev.b; // "wet memory": where a drop/trail has wetted the glass clear
 
   // Smooth condensation — a thin haze that fills gradually UP TO a low ceiling, so it
   // never saturates the glass (that is what kept everything running before).
@@ -87,27 +112,42 @@ void main() {
     water = min(fogCeil, water + uFogRate * 0.6 * iTimeDelta);
   }
 
-  // Round droplets at two scales — small dense beads + larger sparse drops.
-  float beads = dropLayer(gl_FragCoord.xy, 16.0, 0.8, 1.6, 4.5, uDropRate * 0.40) * 0.8;
-  float bigDrops = dropLayer(gl_FragCoord.xy, 48.0, 0.5, 5.0, 11.0, uDropRate * 0.26) * 1.1;
-  water = max(water, max(beads, bigDrops));
+  // Static condensation beads — kept thin (below the run threshold) so they stay put.
+  float beads = dropLayer(gl_FragCoord.xy, 16.0, 0.8, 1.6, 4.5, uDropRate * 0.40) * 0.55;
+  water = max(water, beads);
 
-  // Gravity: only near-saturated drops run; they pull water from above into a trail.
-  float runMask = smoothstep(0.8, 1.0, water);
-  vel = mix(vel, runMask, 0.12);
-  vec2 up = vec2(0.0, texel.y) * (1.0 + vel * uGravity * 80.0);
-  float above = texture(iPrevious, uv + up).r;
-  water = mix(water, max(water, above), runMask * 0.6);
-  water -= runMask * 0.03; // running water thins out so trails fade
+  // Occasional large drops dropped as impulses — these are heavy enough to run.
+  float runner = dropImpulse(gl_FragCoord.xy, 64.0, 6.0, 6.0, 13.0, uDropRate * 0.9);
+  water = max(water, runner);
 
-  // Merge with horizontal neighbours (surface tension-ish).
+  // --- Running dynamics: big drops slide, leave trails, and absorb what they pass ---
+  // Thick drops overcome surface tension and accelerate; fog and small beads stay put.
+  float pinned = smoothstep(0.6, 1.0, water);
+  vel += uGravity * 0.35 * pinned;        // gravity accelerates big drops
+  vel *= 0.90;                             // drag
+  vel = clamp(vel, 0.0, 3.5) * step(0.001, pinned);
+
+  // Semi-Lagrangian advection: water flows down from vel pixels above.
+  vec4 srcAbove = texture(iPrevious, uv + vec2(0.0, vel) * texel);
+  // The arriving drop OR a thinned residual of what was here (the wetted trail).
+  float advected = max(srcAbove.r, water * uTrail);
+  float motion = smoothstep(0.05, 0.4, vel);
+  water = mix(water, advected, motion);
+  // Absorbed drops are pulled along at the moving drop's speed (merge + accelerate).
+  vel = mix(vel, max(vel, srcAbove.g), motion);
+
+  // Gentle horizontal coalescence: only fills the gap *between* two touching drops.
   float nL = texture(iPrevious, uv - vec2(texel.x, 0.0)).r;
   float nR = texture(iPrevious, uv + vec2(texel.x, 0.0)).r;
-  water = max(water, (nL + nR) * 0.5 * 0.9 * runMask);
+  water = max(water, min(nL, nR) * 0.96);
+
+  // Wet memory: real water (drop/trail) keeps the glass clear; fog does not. Slow re-fog.
+  float wetMark = smoothstep(0.33, 0.55, water);
+  clear = max(clear * 0.99, wetMark);
 
   // Evaporation so wiped areas slowly re-fog.
-  water *= (1.0 - 0.05 * iTimeDelta);
-  vel *= 0.96;
+  water *= (1.0 - 0.04 * iTimeDelta);
+  vel *= 0.97;
 
   // Mouse wipe — only when the cursor actually moved this frame (passing, not resting).
   float moved = length(iMouse.xy - iMousePrev);
@@ -116,10 +156,12 @@ void main() {
     float wipe = smoothstep(uWipeRadius, uWipeRadius * 0.4, d);
     water *= (1.0 - wipe);
     vel *= (1.0 - wipe);
+    clear *= (1.0 - wipe);
   }
 
   water = clamp(water, 0.0, 1.5);
-  fragColor = vec4(water, vel, 0.0, 1.0);
+  clear = clamp(clear, 0.0, 1.0);
+  fragColor = vec4(water, vel, clear, 1.0);
 }`;
 
 // --- Image pass: refraction + fog + specular composite over the landscape photo ---
@@ -140,6 +182,7 @@ void main() {
   vec2 texel = 1.0 / iResolution;
 
   float hC = texture(iBuffer, uv).r;
+  float wet = texture(iBuffer, uv).b; // wet-trail memory written by the sim
   float hL = texture(iBuffer, uv - vec2(texel.x, 0.0)).r;
   float hR = texture(iBuffer, uv + vec2(texel.x, 0.0)).r;
   float hD = texture(iBuffer, uv - vec2(0.0, texel.y)).r;
@@ -149,9 +192,10 @@ void main() {
   vec3 nrm = normalize(vec3(-grad * 4.0, 1.0));
   float slope = length(grad);
 
-  // Droplet edges and wiped (near-dry) glass read as clear; flat fog reads blurry.
+  // Clear glass = droplet edges (refraction), wiped/dry glass, OR a wet trail.
+  // Flat condensation fog (no drop, not wetted) stays blurry.
   float droplet = smoothstep(0.02, 0.25, slope);
-  float clarity = clamp(droplet + (1.0 - smoothstep(0.0, 0.15, hC)), 0.0, 1.0);
+  float clarity = clamp(droplet + wet * 0.85 + (1.0 - smoothstep(0.0, 0.15, hC)), 0.0, 1.0);
 
   // Refraction: displace the background sample by the surface gradient.
   vec2 aspect = vec2(iResolution.y / iResolution.x, 1.0);
@@ -200,6 +244,7 @@ const example: ShaderExample = {
     { name: 'uWipeRadius', type: 'float', default: 40.0, min: 5, max: 120, step: 1, label: 'Wipe Radius' },
     { name: 'uFogBlur', type: 'float', default: 4.0, min: 0, max: 8, step: 0.1, label: 'Fog Blur' },
     { name: 'uGravity', type: 'float', default: 0.5, min: 0, max: 1, step: 0.01, label: 'Gravity' },
+    { name: 'uTrail', type: 'float', default: 0.5, min: 0, max: 0.85, step: 0.01, label: 'Trail Persistence' },
   ],
   textures: [
     { channel: 0, url: '/src/examples/05-rain-on-glass/background.jpg', label: 'Landscape' },
