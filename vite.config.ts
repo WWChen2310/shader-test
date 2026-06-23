@@ -1,7 +1,11 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  build: {
+    target: ['esnext'],
+  },
   test: {
+    include: ['tests/unit/**/*.test.ts'],
     environment: 'jsdom',
     coverage: {
       provider: 'v8',
