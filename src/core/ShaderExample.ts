@@ -37,6 +37,9 @@ export interface ShaderSources {
   vertex?: string;
   /** WebGL2: fragment shader source (GLSL ES 3.0) */
   fragment?: string;
+  /** WebGL2: optional simulation/feedback fragment (GLSL ES 3.0). When present the
+   *  renderer runs a ping-pong buffer: this writes state, `fragment` composites it. */
+  buffer?: string;
   /** WebGPU: render shader module (WGSL with @vertex + @fragment entry points) */
   render?: string;
   /** WebGPU: compute shader module (WGSL with @compute entry point) */
@@ -52,7 +55,7 @@ export interface ShaderExample {
   uniforms: UniformSchema[];
   textures?: TextureInput[];
   sources: {
-    webgl2?: Pick<ShaderSources, 'vertex' | 'fragment'>;
+    webgl2?: Pick<ShaderSources, 'vertex' | 'fragment' | 'buffer'>;
     webgpu?: Pick<ShaderSources, 'render' | 'compute'>;
   };
 }
