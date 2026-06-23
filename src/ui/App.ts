@@ -119,8 +119,10 @@ export async function startApp(root: HTMLElement): Promise<void> {
     }
 
     if (example.textures?.length) {
+      const r = renderer;
+      if (!r) return;
       await Promise.all(
-        example.textures.map(t => loadImage(t.url).then(img => renderer!.setTexture(t.channel, img)))
+        example.textures.map(t => loadImage(t.url).then(img => r.setTexture(t.channel, img)))
       );
     }
 

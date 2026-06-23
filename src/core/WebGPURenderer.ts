@@ -208,11 +208,12 @@ export class WebGPURenderer implements Renderer {
   }
 
   setTexture(_channel: number, _source: TexImageSource): void {
-    console.warn('[WebGPURenderer] setTexture not yet implemented');
+    throw new Error('[WebGPURenderer] setTexture not yet implemented');
   }
 
   render(state: FrameState): void {
     if (!this.pipeline) return;
+    if (!this.bindGroup) return;
 
     const data = this.uniformData;
     data[0] = state.time;
@@ -250,7 +251,7 @@ export class WebGPURenderer implements Renderer {
       }],
     });
     rp.setPipeline(this.pipeline);
-    rp.setBindGroup(0, this.bindGroup!);
+    rp.setBindGroup(0, this.bindGroup);
     rp.draw(this.renderVertexCount, this.renderInstanceCount);
     rp.end();
 
