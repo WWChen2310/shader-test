@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { deduplicateById } from '../../src/core/registry';
+import { deduplicateById, loadRegistry } from '../../src/core/registry';
 import type { ShaderExample } from '../../src/core/ShaderExample';
 
 function makeExample(id: string): ShaderExample {
@@ -30,5 +30,15 @@ describe('deduplicateById', () => {
 
   it('returns empty array for empty input', () => {
     expect(deduplicateById([])).toEqual([]);
+  });
+});
+
+describe('loadRegistry', () => {
+  it('loads all example modules sorted by id', async () => {
+    const examples = await loadRegistry();
+    const ids = examples.map(e => e.id);
+    expect(ids).toContain('01-procedural-plasma');
+    expect(ids).toContain('05-rain-on-glass');
+    expect([...ids]).toEqual([...ids].sort((a, b) => a.localeCompare(b)));
   });
 });

@@ -46,4 +46,28 @@ describe('builtin tracker mousePrev', () => {
     const state = tracker.tick(0);
     expect(state.mousePrev).toEqual([0, 0]);
   });
+
+  it('click sets both current and click mouse coords; cleanup detaches', () => {
+    const tracker = createBuiltinTracker();
+    const canvas = fakeCanvas();
+    const detach = tracker.attachMouse(canvas);
+    canvas.dispatchEvent(new MouseEvent('click', { clientX: 30, clientY: 40 }));
+    const s = tracker.tick(0);
+    expect(s.mouse[0]).toBeCloseTo(30); // x
+    expect(s.mouse[1]).toBeCloseTo(60); // y flipped (100-40)
+    expect(s.mouse[2]).toBeCloseTo(30); // clickX
+    expect(s.mouse[3]).toBeCloseTo(60); // clickY
+
+    detach();
+    canvas.dispatchEvent(new MouseEvent('click', { clientX: 5, clientY: 5 }));
+    const s2 = tracker.tick(16);
+    expect(s2.mouse[2]).toBeCloseTo(30); // unchanged after detach
+  });
+
+  it('setResolution updates the reported resolution', () => {
+    const tracker = createBuiltinTracker();
+    tracker.setResolution(800, 600);
+    const s = tracker.tick(0);
+    expect(s.resolution).toEqual([800, 600]);
+  });
 });
