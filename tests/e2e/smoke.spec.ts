@@ -4,6 +4,7 @@ const EXAMPLES = [
   '01-procedural-plasma',
   '02-raymarch-sdf',
   '03-post-edge-detect',
+  '05-rain-on-glass',
 ];
 
 async function selectExample(page: Page, id: string): Promise<void> {
@@ -58,6 +59,24 @@ test.describe('Shader Test Harness smoke tests', () => {
       expect(hasPixels, `Canvas is black for ${id}`).toBe(true);
     });
   }
+
+  test('05-rain-on-glass survives a mouse wipe without errors', async ({ page }) => {
+    await selectExample(page, '05-rain-on-glass');
+
+    const box = await page.locator('#main-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.5);
+      await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.5, { steps: 12 });
+    }
+    await page.waitForTimeout(300);
+
+    const errorVisible = await page.locator('#error-console.visible').isVisible();
+    expect(errorVisible, 'Error console visible after wipe').toBe(false);
+
+    const hasPixels = await canvasHasNonBlackPixels(page);
+    expect(hasPixels, 'Canvas is black after wipe').toBe(true);
+  });
 
   test('FPS counter is non-empty after a second', async ({ page }) => {
     await page.waitForTimeout(1200);
