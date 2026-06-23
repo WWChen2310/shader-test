@@ -16,6 +16,7 @@ export function createBuiltinTracker(): BuiltinTracker {
   let frame = 0;
   let resolution: [number, number] = [1, 1];
   let mouse: [number, number, number, number] = [0, 0, 0, 0];
+  let prevMouse: [number, number] = [0, 0];
 
   return {
     tick(timestamp: number): FrameState {
@@ -26,7 +27,8 @@ export function createBuiltinTracker(): BuiltinTracker {
       const time = (timestamp - startTime) / 1000;
       const timeDelta = (timestamp - lastTime) / 1000;
       lastTime = timestamp;
-      const state: FrameState = { time, timeDelta, frame, resolution, mouse };
+      const state: FrameState = { time, timeDelta, frame, resolution, mouse, mousePrev: prevMouse };
+      prevMouse = [mouse[0], mouse[1]];
       frame++;
       return state;
     },
@@ -60,6 +62,7 @@ export function createBuiltinTracker(): BuiltinTracker {
       startTime = -1;
       lastTime = -1;
       frame = 0;
+      prevMouse = [0, 0];
     },
   };
 }

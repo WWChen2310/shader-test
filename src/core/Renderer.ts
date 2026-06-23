@@ -7,6 +7,8 @@ export interface FrameState {
   resolution: [number, number];
   /** [x, y, clickX, clickY] — pixel coords, clickX/Y are last click position */
   mouse: [number, number, number, number];
+  /** [x, y] — pixel coords of the previous frame's mouse position (y-up) */
+  mousePrev: [number, number];
 }
 
 export interface RendererCapabilities {
