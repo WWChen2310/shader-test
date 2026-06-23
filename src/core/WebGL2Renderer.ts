@@ -14,8 +14,6 @@ void main() {
 
 interface PassState {
   program: WebGLProgram;
-  fbo: WebGLFramebuffer | null;
-  colorTex: WebGLTexture | null;
 }
 
 export class WebGL2Renderer implements Renderer {
@@ -24,6 +22,16 @@ export class WebGL2Renderer implements Renderer {
   private passes: PassState[] = [];
   private uniformCache = new Map<string, WebGLUniformLocation | null>();
   private channelTextures = new Map<number, WebGLTexture>();
+
+  // Feedback (ping-pong) state — only used when an example declares a `buffer` source.
+  private feedback = false;
+  private simProgram: WebGLProgram | null = null;
+  private imageProgram: WebGLProgram | null = null;
+  private fbos: [WebGLFramebuffer, WebGLFramebuffer] | null = null;
+  private bufTex: [WebGLTexture, WebGLTexture] | null = null;
+  private bufSize: [number, number] = [0, 0];
+  private readIdx = 0;
+  private floatOk = false;
 
   readonly capabilities: RendererCapabilities = {
     supportsCompute: false,
@@ -45,13 +53,16 @@ export class WebGL2Renderer implements Renderer {
       throw new Error(`Example "${example.id}" has no WebGL2 fragment source.`);
     }
 
-    const passId = example.passes[0]?.id ?? 'main';
-    const program = this.buildProgram(
-      src.vertex ?? DEFAULT_VERT,
-      src.fragment,
-      passId
-    );
-    this.passes = [{ program, fbo: null, colorTex: null }];
+    this.imageProgram = this.buildProgram(src.vertex ?? DEFAULT_VERT, src.fragment, 'image');
+    this.feedback = !!src.buffer;
+
+    if (this.feedback) {
+      this.simProgram = this.buildProgram(DEFAULT_VERT, src.buffer!, 'sim');
+      this.floatOk = !!this.gl.getExtension('EXT_color_buffer_float');
+      this.passes = [{ program: this.simProgram }, { program: this.imageProgram }];
+    } else {
+      this.passes = [{ program: this.imageProgram }];
+    }
     this.uniformCache.clear();
   }
 
@@ -134,38 +145,133 @@ export class WebGL2Renderer implements Renderer {
   }
 
   render(state: FrameState): void {
-    const { gl, passes } = this;
-    if (!passes.length) return;
+    const { gl } = this;
+    if (!this.imageProgram) return;
 
     const [w, h] = state.resolution;
-    gl.viewport(0, 0, w, h);
 
-    const { program } = passes[0]!;
-    gl.useProgram(program);
-
-    // Built-in uniforms
+    // Built-in uniforms (applied to every program via the passes loop).
     this.setUniform('iTime', state.time);
     this.setUniform('iTimeDelta', state.timeDelta);
     this.setUniform('iFrame', state.frame);
     this.setUniform('iResolution', [w, h]);
     this.setUniform('iMouse', state.mouse);
+    this.setUniform('iMousePrev', state.mousePrev);
 
-    // Channel textures
+    if (this.feedback && this.simProgram) {
+      this.ensureBuffers(w, h);
+      const readT = this.bufTex![this.readIdx]!;
+      const writeIdx = 1 - this.readIdx;
+
+      // --- Simulation pass: write next state into the write buffer ---
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos![writeIdx]!);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.simProgram);
+      this.bindSampler(this.simProgram, 'iPrevious', readT, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // --- Image pass: composite the just-written state to the canvas ---
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.imageProgram);
+      this.bindSampler(this.imageProgram, 'iBuffer', this.bufTex![writeIdx]!, 0);
+      this.bindChannels(this.imageProgram, 1); // iChannelN start at unit 1 (iBuffer holds unit 0)
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      this.readIdx = writeIdx;
+    } else {
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.imageProgram);
+      this.bindChannels(this.imageProgram, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+  }
+
+  private bindSampler(program: WebGLProgram, name: string, tex: WebGLTexture, unit: number): void {
+    const { gl } = this;
+    const cacheKey = `${program}:${name}`;
+    let loc = this.uniformCache.get(cacheKey);
+    if (loc === undefined) {
+      loc = gl.getUniformLocation(program, name);
+      this.uniformCache.set(cacheKey, loc);
+    }
+    if (!loc) return;
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(loc, unit);
+  }
+
+  private bindChannels(program: WebGLProgram, baseUnit: number): void {
+    const { gl } = this;
     this.channelTextures.forEach((tex, channel) => {
-      const cacheKey = `${program}:iChannel${channel}`;
+      const name = `iChannel${channel}`;
+      const cacheKey = `${program}:${name}`;
       let loc = this.uniformCache.get(cacheKey);
       if (loc === undefined) {
-        loc = gl.getUniformLocation(program, `iChannel${channel}`);
+        loc = gl.getUniformLocation(program, name);
         this.uniformCache.set(cacheKey, loc);
       }
-      if (loc) {
-        gl.activeTexture(gl.TEXTURE0 + channel);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.uniform1i(loc, channel);
-      }
+      if (!loc) return;
+      const unit = baseUnit + channel;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(loc, unit);
     });
+  }
 
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  private ensureBuffers(w: number, h: number): void {
+    const { gl } = this;
+    if (this.bufTex && this.bufSize[0] === w && this.bufSize[1] === h) return;
+    this.disposeBuffers();
+
+    const makeTex = (): WebGLTexture => {
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      const internal = this.floatOk ? gl.RGBA16F : gl.RGBA8;
+      const type = this.floatOk ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+      gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+    const t0 = makeTex();
+    const t1 = makeTex();
+
+    const makeFbo = (tex: WebGLTexture): WebGLFramebuffer => {
+      const f = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      return f;
+    };
+    const f0 = makeFbo(t0);
+    const f1 = makeFbo(t1);
+
+    // If float targets are not framebuffer-complete, fall back to RGBA8 once.
+    if (this.floatOk && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(f0);
+      gl.deleteFramebuffer(f1);
+      gl.deleteTexture(t0);
+      gl.deleteTexture(t1);
+      this.floatOk = false;
+      this.ensureBuffers(w, h);
+      return;
+    }
+
+    for (const f of [f0, f1]) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    this.bufTex = [t0, t1];
+    this.fbos = [f0, f1];
+    this.bufSize = [w, h];
+    this.readIdx = 0;
   }
 
   async readback(_passId: string): Promise<ArrayBuffer> {
@@ -182,12 +288,32 @@ export class WebGL2Renderer implements Renderer {
   private disposePasses(): void {
     const { gl } = this;
     if (!gl) return;
-    for (const { program, fbo, colorTex } of this.passes) {
-      gl.deleteProgram(program);
-      if (fbo) gl.deleteFramebuffer(fbo);
-      if (colorTex) gl.deleteTexture(colorTex);
+    if (this.imageProgram) {
+      gl.deleteProgram(this.imageProgram);
+      this.imageProgram = null;
+    }
+    if (this.simProgram) {
+      gl.deleteProgram(this.simProgram);
+      this.simProgram = null;
     }
     this.passes = [];
+    this.feedback = false;
+    this.disposeBuffers();
     this.uniformCache.clear();
+  }
+
+  private disposeBuffers(): void {
+    const { gl } = this;
+    if (!gl) return;
+    if (this.fbos) {
+      this.fbos.forEach(f => gl.deleteFramebuffer(f));
+      this.fbos = null;
+    }
+    if (this.bufTex) {
+      this.bufTex.forEach(t => gl.deleteTexture(t));
+      this.bufTex = null;
+    }
+    this.bufSize = [0, 0];
+    this.readIdx = 0;
   }
 }
