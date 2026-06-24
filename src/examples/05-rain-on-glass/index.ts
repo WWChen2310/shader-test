@@ -56,13 +56,14 @@ float dropLayer(vec2 frag, float grid, float tScale, float rMin, float rMax, flo
       vec2 cid = cellId + vec2(float(i), float(j));
       float bucket = floor(iTime * tScale);
       if (hash21(cid * 1.7 + bucket * 37.0) < density) {
-        vec2 jit = vec2(hash21(cid + 11.0), hash21(cid + 23.0)) - 0.5;
-        vec2 center = (cid + 0.5 + jit * 0.7) * grid;
-        float radius = mix(rMin, rMax, hash21(cid + 41.0));
+        // re-randomize position/size/shape every bucket so beads don't sit on a fixed grid
+        vec2 jit = vec2(hash21(cid + bucket * 3.0 + 11.0), hash21(cid + bucket * 5.0 + 23.0)) - 0.5;
+        vec2 center = (cid + 0.5 + jit * 0.8) * grid;
+        float radius = mix(rMin, rMax, hash21(cid + bucket * 2.0 + 41.0));
         vec2 d = frag - center;
-        d.y *= mix(0.78, 1.28, hash21(cid + 59.0)); // slight oval per drop
+        d.y *= mix(0.78, 1.28, hash21(cid + bucket * 4.0 + 59.0)); // slight oval per drop
         float blob = smoothstep(radius, radius * 0.2, length(d));
-        result = max(result, blob * (0.6 + 0.4 * hash21(cid + 7.0)));
+        result = max(result, blob * (0.6 + 0.4 * hash21(cid + bucket + 7.0)));
       }
     }
   }
@@ -78,14 +79,17 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
     for (int i = -1; i <= 1; i++) {
       vec2 cid = cellId + vec2(float(i), float(j));
       float cyc = iTime / period + hash21(cid + 2.3);
+      float cycle = floor(cyc);
       float fire = step(fract(cyc), 0.05); // brief deposit window
-      if (fire > 0.5 && hash21(cid + floor(cyc) * 17.0) < density) {
-        vec2 jit = vec2(hash21(cid + 11.0), hash21(cid + 23.0)) - 0.5;
-        vec2 center = (cid + 0.5 + jit * 0.6) * grid;
-        float radius = mix(rMin, rMax, hash21(cid + 41.0));
+      if (fire > 0.5 && hash21(cid + cycle * 17.0) < density) {
+        // re-randomize position/size/shape every cycle so a cell never drops in the same spot
+        vec2 jit = vec2(hash21(cid + cycle * 9.0 + 11.0), hash21(cid + cycle * 13.0 + 23.0)) - 0.5;
+        vec2 center = (cid + 0.5 + jit * 0.9) * grid;
+        float radius = mix(rMin, rMax, hash21(cid + cycle * 3.0 + 41.0));
         vec2 d = frag - center;
-        d.y *= mix(0.8, 1.25, hash21(cid + 59.0));
-        result = max(result, smoothstep(radius, radius * 0.2, length(d)));
+        d.y *= mix(0.8, 1.25, hash21(cid + cycle * 7.0 + 59.0));
+        // flat-topped profile: the drop body (and thus its trail) is full width, not a tiny core
+        result = max(result, smoothstep(radius, radius * 0.6, length(d)));
       }
     }
   }
@@ -158,7 +162,9 @@ void main() {
   // Wet memory IS the trail: every pixel a drop occupies (now or last frame) is marked wet
   // and stays optically clear; it decays slowly so the trail fades over a few seconds. The
   // image pass renders this as a clear streak through the fog along the drop's curved path.
-  float wetMark = smoothstep(0.45, 0.85, max(water, prev.r));
+  // Trail = the drop's full body width (runner body > 0.6; beads stay below, so only
+  // running drops leave trails), captured into the persistent wet channel.
+  float wetMark = smoothstep(0.6, 0.85, max(water, prev.r));
   clear = max(clear * mix(0.95, 0.997, uTrail), wetMark); // uTrail = how long trails persist
 
   // Evaporation so wiped areas slowly re-fog.
