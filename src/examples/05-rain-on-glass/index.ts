@@ -116,38 +116,48 @@ void main() {
   float beads = dropLayer(gl_FragCoord.xy, 16.0, 0.8, 1.6, 4.5, uDropRate * 0.40) * 0.55;
   water = max(water, beads);
 
-  // Occasional large drops dropped as impulses — these are heavy enough to run.
-  float runner = dropImpulse(gl_FragCoord.xy, 64.0, 6.0, 6.0, 13.0, uDropRate * 0.9);
+  // Occasional large drops dropped as impulses — big and heavy enough to run and streak.
+  float runner = dropImpulse(gl_FragCoord.xy, 80.0, 5.0, 9.0, 18.0, uDropRate * 1.0);
   water = max(water, runner);
 
-  // --- Running dynamics: big drops slide, leave trails, and absorb what they pass ---
-  // Thick drops overcome surface tension and accelerate; fog and small beads stay put.
-  float pinned = smoothstep(0.6, 1.0, water);
-  vel += uGravity * 0.35 * pinned;        // gravity accelerates big drops
-  vel *= 0.90;                             // drag
-  vel = clamp(vel, 0.0, 3.5) * step(0.001, pinned);
+  // --- Running dynamics: drops slide down, leave a wet trail, and merge on contact ---
+  // GATHER incoming running water from above. A source k px up reaches this pixel when
+  // its stored downward speed (.g) is >= k, so drops actually advance into the fog below
+  // (the previous version only moved water that already had speed, so drops never went
+  // anywhere and no trail was drawn).
+  float recvH = 0.0, recvV = 0.0;
+  for (int k = 1; k <= 6; k++) {
+    vec4 s = texture(iPrevious, uv + vec2(0.0, float(k)) * texel);
+    float reach = step(float(k) - 0.5, s.g) * s.r;
+    if (reach > recvH) { recvH = reach; recvV = s.g; }
+  }
 
-  // Semi-Lagrangian advection: water flows down from vel pixels above.
-  vec4 srcAbove = texture(iPrevious, uv + vec2(0.0, vel) * texel);
-  // The arriving drop OR a thinned residual of what was here (the wetted trail).
-  float advected = max(srcAbove.r, water * uTrail);
-  float motion = smoothstep(0.05, 0.4, vel);
-  water = mix(water, advected, motion);
-  // Absorbed drops are pulled along at the moving drop's speed (merge + accelerate).
-  vel = mix(vel, max(vel, srcAbove.g), motion);
+  // Water that is itself running recedes to a thin residual — that residual is the TRAIL
+  // left on the glass. The incoming drop is laid on top (so it moves down and, via max,
+  // absorbs whatever it lands on — beads or other drops — and they fall together).
+  float myRun = smoothstep(0.6, 0.95, water);
+  float residual = mix(water, water * uTrail, myRun);
+  water = max(residual, recvH);
 
-  // Gentle horizontal coalescence: only fills the gap *between* two touching drops.
+  // Gentle horizontal coalescence: fill the gap between two touching drops.
   float nL = texture(iPrevious, uv - vec2(texel.x, 0.0)).r;
   float nR = texture(iPrevious, uv + vec2(texel.x, 0.0)).r;
   water = max(water, min(nL, nR) * 0.96);
 
-  // Wet memory: real water (drop/trail) keeps the glass clear; fog does not. Slow re-fog.
-  float wetMark = smoothstep(0.33, 0.55, water);
+  // Velocity: thick water is heavy and accelerates; a merged drop inherits the faster
+  // speed; thin fog/trail is pinned so it stays put.
+  float pinned = smoothstep(0.6, 1.0, water);
+  vel = max(vel, recvV);
+  vel += uGravity * 0.5 * pinned;
+  vel *= 0.92;
+  vel = clamp(vel, 0.0, 6.0) * step(0.001, pinned);
+
+  // Wet memory: drops & trails keep the glass optically clear; fog stays blurry. Re-fog.
+  float wetMark = smoothstep(0.33, 0.6, water);
   clear = max(clear * 0.99, wetMark);
 
-  // Evaporation so wiped areas slowly re-fog.
-  water *= (1.0 - 0.04 * iTimeDelta);
-  vel *= 0.97;
+  // Evaporation so trails fade over several seconds and wiped areas slowly re-fog.
+  water *= (1.0 - 0.06 * iTimeDelta);
 
   // Mouse wipe — only when the cursor actually moved this frame (passing, not resting).
   float moved = length(iMouse.xy - iMousePrev);
@@ -212,6 +222,11 @@ void main() {
   vec3 col = mix(base, vec3(luma), 0.35 * fogAmt);
   col = mix(col, col * 0.9 + 0.18, fogAmt);
 
+  // Wet running trail (wetted glass away from drop bodies) reads as a crisper, slightly
+  // higher-contrast streak against the surrounding flat fog, so the path is clearly drawn.
+  float trail = clamp(wet * (1.0 - droplet), 0.0, 1.0);
+  col = mix(col, (col - 0.5) * 1.15 + 0.5, trail * 0.6);
+
   // Wet specular sheen + fresnel rim on droplet surfaces.
   vec3 lightDir = normalize(vec3(-0.3, 0.6, 0.7));
   float spec = pow(max(dot(nrm, lightDir), 0.0), 40.0) * droplet;
@@ -244,7 +259,7 @@ const example: ShaderExample = {
     { name: 'uWipeRadius', type: 'float', default: 40.0, min: 5, max: 120, step: 1, label: 'Wipe Radius' },
     { name: 'uFogBlur', type: 'float', default: 4.0, min: 0, max: 8, step: 0.1, label: 'Fog Blur' },
     { name: 'uGravity', type: 'float', default: 0.5, min: 0, max: 1, step: 0.01, label: 'Gravity' },
-    { name: 'uTrail', type: 'float', default: 0.5, min: 0, max: 0.85, step: 0.01, label: 'Trail Persistence' },
+    { name: 'uTrail', type: 'float', default: 0.65, min: 0, max: 0.9, step: 0.01, label: 'Trail Persistence' },
   ],
   textures: [
     { channel: 0, url: '/src/examples/05-rain-on-glass/background.jpg', label: 'Landscape' },
