@@ -146,6 +146,9 @@ void main() {
     float land = step(abs(fall - float(k)), 0.7) * srRun;
     arriving = max(arriving, sr * land);
   }
+  // A running drop loses a little of itself as it goes, so it gradually SHRINKS, drops below
+  // the run threshold and finally stops or evaporates — its water is not duplicated downward.
+  arriving *= 0.996;
 
   // Water that was running here last frame has MOVED ON, so vacate it back toward the fog
   // level (its path is remembered in the wet channel below). Fog, beads and freshly-spawned
@@ -154,10 +157,16 @@ void main() {
   float vacated = mix(water, min(water, fogCeil), wasRun);
   water = max(vacated, arriving);
 
-  // Horizontal coalescence: fill the gap between two touching drops so they merge sideways.
+  // Coalescence + surface tension: fill the gap between two touching drops, AND relax the
+  // surface inside drops toward the local average so two merged drops settle into ONE smooth
+  // dome with clean, even refraction. Beads (below the threshold) are left crisp and untouched.
   float nL = texture(iPrevious, uv - vec2(texel.x, 0.0)).r;
   float nR = texture(iPrevious, uv + vec2(texel.x, 0.0)).r;
+  float nU = texture(iPrevious, uv + vec2(0.0, texel.y)).r;
+  float nD = texture(iPrevious, uv - vec2(0.0, texel.y)).r;
   water = max(water, min(nL, nR) * 0.95);
+  float lap = (nL + nR + nU + nD) - 4.0 * prev.r;
+  water += lap * 0.16 * smoothstep(0.72, 0.95, prev.r);
 
   // Wet memory IS the trail: every pixel a drop occupies (now or last frame) is marked wet
   // and stays optically clear; it decays slowly so the trail fades over a few seconds. The
@@ -203,12 +212,14 @@ void main() {
 
   float hC = texture(iBuffer, uv).r;
   float wet = texture(iBuffer, uv).b; // wet-trail memory written by the sim
-  float hL = texture(iBuffer, uv - vec2(texel.x, 0.0)).r;
-  float hR = texture(iBuffer, uv + vec2(texel.x, 0.0)).r;
-  float hD = texture(iBuffer, uv - vec2(0.0, texel.y)).r;
-  float hU = texture(iBuffer, uv + vec2(0.0, texel.y)).r;
+  // Sample the gradient over a 2px stencil so a drop interior refracts as a clean, even lens
+  // rather than picking up single-pixel bumps.
+  float hL = texture(iBuffer, uv - vec2(2.0 * texel.x, 0.0)).r;
+  float hR = texture(iBuffer, uv + vec2(2.0 * texel.x, 0.0)).r;
+  float hD = texture(iBuffer, uv - vec2(0.0, 2.0 * texel.y)).r;
+  float hU = texture(iBuffer, uv + vec2(0.0, 2.0 * texel.y)).r;
 
-  vec2 grad = vec2(hR - hL, hU - hD);
+  vec2 grad = vec2(hR - hL, hU - hD) * 0.5;
   vec3 nrm = normalize(vec3(-grad * 4.0, 1.0));
   float slope = length(grad);
 
