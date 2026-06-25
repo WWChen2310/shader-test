@@ -80,7 +80,7 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
       vec2 cid = cellId + vec2(float(i), float(j));
       float cyc = iTime / period + hash21(cid + 2.3);
       float cycle = floor(cyc);
-      float fire = step(fract(cyc), 0.05); // brief deposit window
+      float fire = step(fract(cyc), 0.006); // ~1 frame: deposit one drop, then let it translate
       if (fire > 0.5 && hash21(cid + cycle * 17.0) < density) {
         // re-randomize position/size/shape every cycle so a cell never drops in the same spot
         vec2 jit = vec2(hash21(cid + cycle * 9.0 + 11.0), hash21(cid + cycle * 13.0 + 23.0)) - 0.5;
@@ -88,8 +88,8 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
         float radius = mix(rMin, rMax, hash21(cid + cycle * 3.0 + 41.0));
         vec2 d = frag - center;
         d.y *= mix(0.8, 1.25, hash21(cid + cycle * 7.0 + 59.0));
-        // flat-topped profile: the drop body (and thus its trail) is full width, not a tiny core
-        result = max(result, smoothstep(radius, radius * 0.6, length(d)));
+        // smooth dome (no flat plateau) so the drop is round and full, refracting as one clean lens
+        result = max(result, smoothstep(radius, 0.0, length(d)));
       }
     }
   }
@@ -103,94 +103,75 @@ void main() {
   // Start dry.
   if (iFrame < 1.5) { fragColor = vec4(0.0); return; }
 
+  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail.
   vec4 prev = texture(iPrevious, uv);
-  float water = prev.r;
-  float clear = prev.b; // "wet memory": where a drop/trail has wetted the glass clear
+  float bg = prev.r;
+  float run = prev.g;
+  float clear = prev.b;
 
-  // Smooth condensation — a thin haze that fills gradually UP TO a low ceiling, so it
-  // never saturates the glass (that is what kept everything running before).
+  // Wander: a smooth drift field plus a sideways pull toward a nearby running drop below, so
+  // the fall path curves instead of running dead straight.
+  float meander = vnoise(vec2(gl_FragCoord.x * 0.008, gl_FragCoord.y * 0.006 + iTime * 0.05)) - 0.5;
+  float gBL = texture(iPrevious, uv + vec2(-6.0, -3.0) * texel).g;
+  float gBR = texture(iPrevious, uv + vec2( 6.0, -3.0) * texel).g;
+  float drift = clamp((meander * 1.3 - (gBR - gBL) * 2.0) * uWander, -0.6, 0.6);
+
+  // --- Translate running drops downward as a RIGID body. Each pixel takes the drop that sat
+  // 'fall' px above it, so the WHOLE drop shifts down by 'fall' and the rows it leaves behind
+  // empty out: the drop keeps its size and the ORIGINAL position is cleared (no shrinking of
+  // the moving drop, no water duplicated). ---
+  float fall = 1.0 + uGravity * 2.0;
+  float arriving = 0.0;
+  for (int k = 1; k <= 4; k++) {
+    float sg = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).g;
+    arriving = max(arriving, sg * step(abs(fall - float(k)), 0.7));
+  }
+  run = arriving;
+
+  // --- Surface tension: fill ONLY concave seams (lap > 0) between merged drops, leaving the
+  // convex domes untouched, so two drops that meet round out into one full, smooth drop. ---
+  float gL = texture(iPrevious, uv - vec2(texel.x, 0.0)).g;
+  float gR = texture(iPrevious, uv + vec2(texel.x, 0.0)).g;
+  float gU = texture(iPrevious, uv + vec2(0.0, texel.y)).g;
+  float gD = texture(iPrevious, uv - vec2(0.0, texel.y)).g;
+  float lap = (gL + gR + gU + gD) - 4.0 * prev.g;
+  run += max(lap, 0.0) * 0.3 * smoothstep(0.15, 0.6, prev.g);
+
+  // --- Spawn new running drops as round domes (brief impulse), then let them translate. ---
+  float runner = dropImpulse(gl_FragCoord.xy, 70.0, 4.0, 8.0, 13.0, uDropRate * 1.1);
+  run = max(run, runner);
+  run *= (1.0 - 0.015 * iTimeDelta); // very slow loss so stray/stopped drops finally clear
+
+  // --- Background condensation: a thin fog haze (capped) plus static beads of varied size. ---
   float aspect = iResolution.x / iResolution.y;
   float fog = vnoise(vec2(uv.x * aspect, uv.y) * 5.0 + iTime * 0.03);
   float fogCeil = 0.30 * (0.6 + 0.4 * fog);
-  if (water < fogCeil) {
-    water = min(fogCeil, water + uFogRate * 0.6 * iTimeDelta);
-  }
-
-  // Condensation across a CONTINUOUS range of sizes (no harsh gap to the runners):
-  // overlapping layers of tiny + small + medium beads, all kept below the run threshold.
+  if (bg < fogCeil) bg = min(fogCeil, bg + uFogRate * 0.6 * iTimeDelta);
   float beadsA = dropLayer(gl_FragCoord.xy, 12.0, 0.8, 1.1, 3.2, uDropRate * 0.45) * 0.5;
   float beadsB = dropLayer(gl_FragCoord.xy, 24.0, 0.6, 3.0, 6.0, uDropRate * 0.32) * 0.55;
   float beadsC = dropLayer(gl_FragCoord.xy, 40.0, 0.4, 5.0, 9.0, uDropRate * 0.22) * 0.58;
-  water = max(water, max(beadsA, max(beadsB, beadsC)));
+  bg = max(bg, max(beadsA, max(beadsB, beadsC)));
+  bg *= (1.0 - 0.05 * iTimeDelta); // old bead positions fade as beads re-randomize
 
-  // Occasional larger drops as impulses — sized to overlap the beads, heavy enough to run.
-  float runner = dropImpulse(gl_FragCoord.xy, 70.0, 4.0, 8.0, 13.0, uDropRate * 1.1);
-  water = max(water, runner);
+  // --- Trail: a running drop sweeps the glass clear over its FULL width (beads live in the
+  // background channel, so they never count); persists per uTrail, then slowly re-fogs. ---
+  float wetMark = smoothstep(0.15, 0.45, run);
+  clear = max(clear * mix(0.95, 0.997, uTrail), wetMark);
 
-  // --- Running dynamics: drops slide down, leave a wandering wet trail, merge on contact ---
-  // Wander: a smooth drift field plus a sideways pull toward nearby water below (a drop
-  // about to be merged) tilt the fall direction, so trails curve instead of running straight.
-  float meander = vnoise(vec2(gl_FragCoord.x * 0.008, gl_FragCoord.y * 0.006 + iTime * 0.05)) - 0.5;
-  float wBL = texture(iPrevious, uv + vec2(-6.0, -3.0) * texel).r;
-  float wBR = texture(iPrevious, uv + vec2( 6.0, -3.0) * texel).r;
-  float drift = clamp((meander * 1.3 - (wBR - wBL) * 2.0) * uWander, -0.6, 0.6);
-
-  // ADVECT (translate) running water downward. A source k px above (along the drift) lands
-  // on THIS pixel when its thickness-scaled fall distance ≈ k. Thicker / merged drops fall a
-  // little faster. Fall is kept small (<=~2 px) so the moving drop draws a gap-free path.
-  float arriving = 0.0;
-  for (int k = 1; k <= 3; k++) {
-    float sr = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).r;
-    float srRun = smoothstep(0.7, 0.95, sr);
-    float fall = 1.0 + srRun * (0.4 + uGravity * 1.6);
-    float land = step(abs(fall - float(k)), 0.7) * srRun;
-    arriving = max(arriving, sr * land);
-  }
-  // A running drop loses a little of itself as it goes, so it gradually SHRINKS, drops below
-  // the run threshold and finally stops or evaporates — its water is not duplicated downward.
-  arriving *= 0.996;
-
-  // Water that was running here last frame has MOVED ON, so vacate it back toward the fog
-  // level (its path is remembered in the wet channel below). Fog, beads and freshly-spawned
-  // drops (which were NOT running last frame) are left untouched so drops can establish.
-  float wasRun = smoothstep(0.7, 0.95, prev.r);
-  float vacated = mix(water, min(water, fogCeil), wasRun);
-  water = max(vacated, arriving);
-
-  // Coalescence + surface tension: fill the gap between two touching drops, AND relax the
-  // surface inside drops toward the local average so two merged drops settle into ONE smooth
-  // dome with clean, even refraction. Beads (below the threshold) are left crisp and untouched.
-  float nL = texture(iPrevious, uv - vec2(texel.x, 0.0)).r;
-  float nR = texture(iPrevious, uv + vec2(texel.x, 0.0)).r;
-  float nU = texture(iPrevious, uv + vec2(0.0, texel.y)).r;
-  float nD = texture(iPrevious, uv - vec2(0.0, texel.y)).r;
-  water = max(water, min(nL, nR) * 0.95);
-  float lap = (nL + nR + nU + nD) - 4.0 * prev.r;
-  water += lap * 0.16 * smoothstep(0.72, 0.95, prev.r);
-
-  // Wet memory IS the trail: every pixel a drop occupies (now or last frame) is marked wet
-  // and stays optically clear; it decays slowly so the trail fades over a few seconds. The
-  // image pass renders this as a clear streak through the fog along the drop's curved path.
-  // Trail = the drop's full body width (runner body > 0.6; beads stay below, so only
-  // running drops leave trails), captured into the persistent wet channel.
-  float wetMark = smoothstep(0.6, 0.85, max(water, prev.r));
-  clear = max(clear * mix(0.95, 0.997, uTrail), wetMark); // uTrail = how long trails persist
-
-  // Evaporation so wiped areas slowly re-fog.
-  water *= (1.0 - 0.05 * iTimeDelta);
-
-  // Mouse wipe — only when the cursor actually moved this frame (passing, not resting).
+  // --- Mouse wipe — only when the cursor actually moved this frame (passing, not resting). ---
   float moved = length(iMouse.xy - iMousePrev);
   if (moved > 0.5) {
     float d = segDist(gl_FragCoord.xy, iMousePrev, iMouse.xy);
     float wipe = smoothstep(uWipeRadius, uWipeRadius * 0.4, d);
-    water *= (1.0 - wipe);
+    bg *= (1.0 - wipe);
+    run *= (1.0 - wipe);
     clear *= (1.0 - wipe);
   }
 
-  water = clamp(water, 0.0, 1.5);
+  bg = clamp(bg, 0.0, 1.2);
+  run = clamp(run, 0.0, 1.5);
   clear = clamp(clear, 0.0, 1.0);
-  fragColor = vec4(water, 0.0, clear, 1.0);
+  fragColor = vec4(bg, run, clear, 1.0);
 }`;
 
 // --- Image pass: refraction + fog + specular composite over the landscape photo ---
@@ -206,18 +187,24 @@ uniform float uFogBlur;
 
 out vec4 fragColor;
 
+// Surface height = max(background fog/beads, running drop). Runners live in .g.
+float bufH(vec2 p) {
+  vec2 b = texture(iBuffer, p).rg;
+  return max(b.x, b.y);
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / iResolution;
   vec2 texel = 1.0 / iResolution;
 
-  float hC = texture(iBuffer, uv).r;
+  float hC = bufH(uv);
   float wet = texture(iBuffer, uv).b; // wet-trail memory written by the sim
   // Sample the gradient over a 2px stencil so a drop interior refracts as a clean, even lens
   // rather than picking up single-pixel bumps.
-  float hL = texture(iBuffer, uv - vec2(2.0 * texel.x, 0.0)).r;
-  float hR = texture(iBuffer, uv + vec2(2.0 * texel.x, 0.0)).r;
-  float hD = texture(iBuffer, uv - vec2(0.0, 2.0 * texel.y)).r;
-  float hU = texture(iBuffer, uv + vec2(0.0, 2.0 * texel.y)).r;
+  float hL = bufH(uv - vec2(2.0 * texel.x, 0.0));
+  float hR = bufH(uv + vec2(2.0 * texel.x, 0.0));
+  float hD = bufH(uv - vec2(0.0, 2.0 * texel.y));
+  float hU = bufH(uv + vec2(0.0, 2.0 * texel.y));
 
   vec2 grad = vec2(hR - hL, hU - hD) * 0.5;
   vec3 nrm = normalize(vec3(-grad * 4.0, 1.0));
