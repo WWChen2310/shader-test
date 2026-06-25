@@ -18,6 +18,7 @@ uniform float uWipeRadius;
 uniform float uGravity;
 uniform float uTrail;
 uniform float uWander;
+uniform float uWind;
 
 out vec4 fragColor;
 
@@ -70,11 +71,13 @@ float dropLayer(vec2 frag, float grid, float tScale, float rMin, float rMax, flo
   return result;
 }
 
-// A large drop deposited as a brief IMPULSE once per cell cycle, then left free for
-// the sim to slide it down (unlike dropLayer, which re-pins drops every frame).
-float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density) {
+// A large drop deposited as a brief IMPULSE once per cell cycle, then left free for the sim
+// to slide it down. Also returns (via the phase out-param) a per-drop random value used to
+// seed an independent wander, so a drop's curve does not depend on its screen position.
+float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density, out float phase) {
   vec2 cellId = floor(frag / grid);
   float result = 0.0;
+  phase = 0.0;
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       vec2 cid = cellId + vec2(float(i), float(j));
@@ -89,7 +92,8 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
         vec2 d = frag - center;
         d.y *= mix(0.8, 1.25, hash21(cid + cycle * 7.0 + 59.0));
         // smooth dome (no flat plateau) so the drop is round and full, refracting as one clean lens
-        result = max(result, smoothstep(radius, 0.0, length(d)));
+        float s = smoothstep(radius, 0.0, length(d));
+        if (s > result) { result = s; phase = hash21(cid + cycle * 5.0 + 71.0); }
       }
     }
   }
@@ -103,30 +107,35 @@ void main() {
   // Start dry.
   if (iFrame < 1.5) { fragColor = vec4(0.0); return; }
 
-  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail.
+  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail,
+  // A = each running drop's private wander phase (so its curve is independent of position).
   vec4 prev = texture(iPrevious, uv);
   float bg = prev.r;
   float run = prev.g;
   float clear = prev.b;
 
-  // Wander: a smooth drift field plus a sideways pull toward a nearby running drop below, so
-  // the fall path curves instead of running dead straight.
-  float meander = vnoise(vec2(gl_FragCoord.x * 0.008, gl_FragCoord.y * 0.006 + iTime * 0.05)) - 0.5;
-  float gBL = texture(iPrevious, uv + vec2(-6.0, -3.0) * texel).g;
-  float gBR = texture(iPrevious, uv + vec2( 6.0, -3.0) * texel).g;
-  float drift = clamp((meander * 1.3 - (gBR - gBL) * 2.0) * uWander, -0.6, 0.6);
-
-  // --- Translate running drops downward as a RIGID body. Each pixel takes the drop that sat
-  // 'fall' px above it, so the WHOLE drop shifts down by 'fall' and the rows it leaves behind
-  // empty out: the drop keeps its size and the ORIGINAL position is cleared (no shrinking of
-  // the moving drop, no water duplicated). ---
+  // --- Per-drop wander + global wind. The drop arriving from above carries its own phase in
+  // A; its sideways drift is an organic 1D noise of (that phase, time), so EACH drop wanders
+  // on its own — the curve no longer depends on where the drop sits on screen. uWind adds a
+  // constant left/right bias to the whole flow. ---
   float fall = 1.0 + uGravity * 2.0;
-  float arriving = 0.0;
+  float incomingPhase = texture(iPrevious, uv + vec2(0.0, fall) * texel).a;
+  float wander = vnoise(vec2(incomingPhase * 37.0, iTime * 0.4)) - 0.5;
+  // Keep the per-frame sideways step small (<= ~0.8px) so the wide drop stays under the
+  // straight-up phase lookup and translates coherently instead of dissipating.
+  float drift = clamp(uWind * 0.4 + wander * 1.0 * uWander, -0.4, 0.4);
+
+  // --- Translate running drops downward as a RIGID body, carrying their phase (A) along. Each
+  // pixel takes the drop that sat 'fall' px above it, so the WHOLE drop shifts down and the rows
+  // it leaves behind empty out: the drop keeps its size and the ORIGINAL position is cleared. ---
+  float arriving = 0.0, arrivingA = 0.0;
   for (int k = 1; k <= 4; k++) {
-    float sg = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).g;
-    arriving = max(arriving, sg * step(abs(fall - float(k)), 0.7));
+    vec2 sga = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).ga;
+    float v = sga.x * step(abs(fall - float(k)), 0.7);
+    if (v > arriving) { arriving = v; arrivingA = sga.y; }
   }
   run = arriving;
+  float runA = arrivingA;
 
   // --- Surface tension: fill ONLY concave seams (lap > 0) between merged drops, leaving the
   // convex domes untouched, so two drops that meet round out into one full, smooth drop. ---
@@ -137,8 +146,10 @@ void main() {
   float lap = (gL + gR + gU + gD) - 4.0 * prev.g;
   run += max(lap, 0.0) * 0.3 * smoothstep(0.15, 0.6, prev.g);
 
-  // --- Spawn new running drops as round domes (brief impulse), then let them translate. ---
-  float runner = dropImpulse(gl_FragCoord.xy, 70.0, 4.0, 8.0, 13.0, uDropRate * 1.1);
+  // --- Spawn new running drops as round domes (brief impulse), each with its own wander phase. ---
+  float spawnPhase;
+  float runner = dropImpulse(gl_FragCoord.xy, 60.0, 2.5, 8.0, 13.0, uDropRate * 1.3, spawnPhase);
+  if (runner > run) { runA = spawnPhase; }
   run = max(run, runner);
   run *= (1.0 - 0.015 * iTimeDelta); // very slow loss so stray/stopped drops finally clear
 
@@ -171,7 +182,7 @@ void main() {
   bg = clamp(bg, 0.0, 1.2);
   run = clamp(run, 0.0, 1.5);
   clear = clamp(clear, 0.0, 1.0);
-  fragColor = vec4(bg, run, clear, 1.0);
+  fragColor = vec4(bg, run, clear, clamp(runA, 0.0, 1.0));
 }`;
 
 // --- Image pass: refraction + fog + specular composite over the landscape photo ---
@@ -268,7 +279,8 @@ const example: ShaderExample = {
     { name: 'uFogBlur', type: 'float', default: 4.0, min: 0, max: 8, step: 0.1, label: 'Fog Blur' },
     { name: 'uGravity', type: 'float', default: 0.5, min: 0, max: 1, step: 0.01, label: 'Gravity' },
     { name: 'uTrail', type: 'float', default: 0.65, min: 0, max: 0.9, step: 0.01, label: 'Trail Persistence' },
-    { name: 'uWander', type: 'float', default: 1.3, min: 0, max: 2.5, step: 0.05, label: 'Trail Wander' },
+    { name: 'uWander', type: 'float', default: 1.0, min: 0, max: 2.5, step: 0.05, label: 'Trail Wander' },
+    { name: 'uWind', type: 'float', default: 0.3, min: -1, max: 1, step: 0.05, label: 'Wind' },
   ],
   textures: [
     { channel: 0, url: '/src/examples/05-rain-on-glass/background.jpg', label: 'Landscape' },
