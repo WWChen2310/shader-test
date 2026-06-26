@@ -194,16 +194,39 @@ void main() {
   float wetMark = smoothstep(0.15, 0.45, run);
   clear = max(clear * mix(0.95, 0.997, uTrail), wetMark);
 
-  // --- Mouse wipe — only when the cursor actually moved this frame (passing, not resting). ---
+  // --- Mouse wipe — only when the cursor actually moved this frame (passing, not resting). The
+  // finger wipes the condensation clear AND shoves drop water aside (it does not vanish). ---
   float moved = length(iMouse.xy - iMousePrev);
   if (moved > 0.5) {
-    float d = segDist(gl_FragCoord.xy, iMousePrev, iMouse.xy);
-    float wipe = smoothstep(uWipeRadius, uWipeRadius * 0.4, d);
+    vec2 a = iMousePrev;
+    vec2 b = iMouse.xy;
+    vec2 ba = b - a;
+    vec2 pa = gl_FragCoord.xy - a;
+    float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    vec2 nearest = a + ba * t;          // closest point on the swipe to this pixel
+    vec2 toP = gl_FragCoord.xy - nearest;
+    float dist = length(toP);
+    vec2 nrm = toP / max(dist, 1e-3);   // outward direction, away from the swipe
+    float R = uWipeRadius;
+
+    // Cloth wipe: clear the fog haze under the contact (beads/fog regenerate, so this is fine).
+    float wipe = smoothstep(R, R * 0.4, dist);
     bg *= (1.0 - wipe);
-    run *= (1.0 - wipe);
     clear *= (1.0 - wipe);
-    if (run < 0.05) { run = 0.0; seed = 0.0; } // wiped-away drop releases its identity too
+
+    // Drops are PUSHED ASIDE, not deleted: the water under the finger leaves its spot and piles
+    // into a ridge just outside the contact. The ridge water is GATHERED from the core of the
+    // previous frame (sampling inward, toward the swipe), so the drop mass is displaced — moved
+    // to the side — rather than created or destroyed.
+    float core = smoothstep(R * 0.85, R * 0.2, dist);                              // under the finger
+    float rim = smoothstep(R * 0.8, R * 1.5, dist) * smoothstep(R * 1.8, R * 1.0, dist); // just outside
+    run *= (1.0 - core);                                                           // shove its water out
+    vec2 inwardUv = clamp((gl_FragCoord.xy - nrm * R * 0.9) * texel, 0.0, 1.0);
+    vec4 shoved = texture(iPrevious, inwardUv);
+    float add = shoved.g * rim;
+    if (add > run) { run = min(run + add, 1.7); seed = shoved.a; }                 // pile up at the side
   }
+  if (run < 0.05) { run = 0.0; seed = 0.0; } // release identity of any drop reduced to nothing
 
   bg = clamp(bg, 0.0, 1.2);
   run = clamp(run, 0.0, 1.7);
