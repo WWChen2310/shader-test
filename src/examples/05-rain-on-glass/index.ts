@@ -152,6 +152,10 @@ void main() {
   if (runner > run) { runA = spawnPhase; }
   run = max(run, runner);
   run *= (1.0 - 0.015 * iTimeDelta); // very slow loss so stray/stopped drops finally clear
+  if (run < 0.05) run = 0.0;         // kill faint residue so it doesn't carry phase around
+  runA *= step(0.1, run);            // phase exists ONLY on real drops, so drift stays uniform
+                                     // elsewhere (a screen-wide phase field was shearing the
+                                     // height into horizontal terraces)
 
   // --- Background condensation: a thin fog haze (capped) plus static beads of varied size. ---
   float aspect = iResolution.x / iResolution.y;
