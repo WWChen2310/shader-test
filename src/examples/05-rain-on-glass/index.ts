@@ -110,20 +110,25 @@ void main() {
   float run = prev.g;
   float clear = prev.b;
 
-  // --- Global (position-independent) wander + wind. The sideways drift is a function of TIME
-  // ONLY, so it is identical at every pixel: the advection below is therefore a pure uniform
-  // shift that can never distort a drop (a per-pixel drift sheared drops into horizontal
-  // smears). Drops spawned at different moments still get different trail curves because each
-  // integrates a different slice of the time-varying wander; uWind is a steady left/right bias.
-  float fall = 1.0 + uGravity * 2.0;
+  // --- Per-column flow + gravity + wind. Every vertical streak runs at its own speed and lean,
+  // and drops accelerate (so they elongate) lower down the glass. CRUCIAL: the speed/drift
+  // fields are LOW-FREQUENCY in x — their wavelength spans many drop-widths — so across any
+  // single drop the gather offset is still effectively uniform. The rigid translate therefore
+  // stays shear-free and the old horizontal smearing cannot return; the variety comes from
+  // *which column* a drop sits in and *when* it spawned, not from per-pixel jitter inside it.
+  float aspect = iResolution.x / iResolution.y;
+  float colSpeed = 0.5 + 1.0 * vnoise(vec2(uv.x * aspect * 2.0, iTime * 0.11));     // streak pace
+  float accel = 0.45 + 0.55 * (1.0 - uv.y);                                         // faster lower down
+  float fall = clamp((1.0 + uGravity * 3.0) * colSpeed * accel, 0.5, 6.0);
   float gust = (vnoise(vec2(iTime * 0.3, 3.7)) - 0.5) + 0.5 * (vnoise(vec2(iTime * 0.83, 9.1)) - 0.5);
-  float drift = clamp(uWind * 0.4 + gust * uWander, -0.45, 0.45);
+  float colDrift = (vnoise(vec2(uv.x * aspect * 1.5, iTime * 0.08 + 19.0)) - 0.5) * 1.6;  // streak lean
+  float drift = clamp(uWind * 0.4 + (gust + colDrift) * uWander, -0.7, 0.7);
 
   // --- Translate running drops downward as a RIGID body. Every pixel takes the drop that sat
-  // 'fall' px above it along the SAME drift, so the whole field shifts uniformly: a drop keeps
-  // its exact shape and the rows it leaves behind empty out (the origin is cleared). ---
+  // 'fall' px above it along the SAME (locally-uniform) drift, so each drop keeps its shape and
+  // the rows it leaves behind empty out (the origin is cleared). ---
   float arriving = 0.0;
-  for (int k = 1; k <= 4; k++) {
+  for (int k = 1; k <= 6; k++) {
     float sg = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).g;
     arriving = max(arriving, sg * step(abs(fall - float(k)), 0.7));
   }
@@ -136,7 +141,6 @@ void main() {
   if (run < 0.05) run = 0.0;         // kill faint residue
 
   // --- Background condensation: a thin fog haze (capped) plus static beads of varied size. ---
-  float aspect = iResolution.x / iResolution.y;
   float fog = vnoise(vec2(uv.x * aspect, uv.y) * 5.0 + iTime * 0.03);
   float fogCeil = 0.30 * (0.6 + 0.4 * fog);
   if (bg < fogCeil) bg = min(fogCeil, bg + uFogRate * 0.6 * iTimeDelta);
