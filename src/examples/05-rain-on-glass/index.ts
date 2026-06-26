@@ -72,12 +72,10 @@ float dropLayer(vec2 frag, float grid, float tScale, float rMin, float rMax, flo
 }
 
 // A large drop deposited as a brief IMPULSE once per cell cycle, then left free for the sim
-// to slide it down. Also returns (via the phase out-param) a per-drop random value used to
-// seed an independent wander, so a drop's curve does not depend on its screen position.
-float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density, out float phase) {
+// to slide it down.
+float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density) {
   vec2 cellId = floor(frag / grid);
   float result = 0.0;
-  phase = 0.0;
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       vec2 cid = cellId + vec2(float(i), float(j));
@@ -92,8 +90,7 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
         vec2 d = frag - center;
         d.y *= mix(0.8, 1.25, hash21(cid + cycle * 7.0 + 59.0));
         // smooth dome (no flat plateau) so the drop is round and full, refracting as one clean lens
-        float s = smoothstep(radius, 0.0, length(d));
-        if (s > result) { result = s; phase = hash21(cid + cycle * 5.0 + 71.0); }
+        result = max(result, smoothstep(radius, 0.0, length(d)));
       }
     }
   }
@@ -107,55 +104,36 @@ void main() {
   // Start dry.
   if (iFrame < 1.5) { fragColor = vec4(0.0); return; }
 
-  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail,
-  // A = each running drop's private wander phase (so its curve is independent of position).
+  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail.
   vec4 prev = texture(iPrevious, uv);
   float bg = prev.r;
   float run = prev.g;
   float clear = prev.b;
 
-  // --- Per-drop wander + global wind. The drop arriving from above carries its own phase in
-  // A; its sideways drift is an organic 1D noise of (that phase, time), so EACH drop wanders
-  // on its own — the curve no longer depends on where the drop sits on screen. uWind adds a
-  // constant left/right bias to the whole flow. ---
+  // --- Global (position-independent) wander + wind. The sideways drift is a function of TIME
+  // ONLY, so it is identical at every pixel: the advection below is therefore a pure uniform
+  // shift that can never distort a drop (a per-pixel drift sheared drops into horizontal
+  // smears). Drops spawned at different moments still get different trail curves because each
+  // integrates a different slice of the time-varying wander; uWind is a steady left/right bias.
   float fall = 1.0 + uGravity * 2.0;
-  float incomingPhase = texture(iPrevious, uv + vec2(0.0, fall) * texel).a;
-  float wander = vnoise(vec2(incomingPhase * 37.0, iTime * 0.4)) - 0.5;
-  // Keep the per-frame sideways step small (<= ~0.8px) so the wide drop stays under the
-  // straight-up phase lookup and translates coherently instead of dissipating.
-  float drift = clamp(uWind * 0.4 + wander * 1.0 * uWander, -0.4, 0.4);
+  float gust = (vnoise(vec2(iTime * 0.3, 3.7)) - 0.5) + 0.5 * (vnoise(vec2(iTime * 0.83, 9.1)) - 0.5);
+  float drift = clamp(uWind * 0.4 + gust * uWander, -0.45, 0.45);
 
-  // --- Translate running drops downward as a RIGID body, carrying their phase (A) along. Each
-  // pixel takes the drop that sat 'fall' px above it, so the WHOLE drop shifts down and the rows
-  // it leaves behind empty out: the drop keeps its size and the ORIGINAL position is cleared. ---
-  float arriving = 0.0, arrivingA = 0.0;
+  // --- Translate running drops downward as a RIGID body. Every pixel takes the drop that sat
+  // 'fall' px above it along the SAME drift, so the whole field shifts uniformly: a drop keeps
+  // its exact shape and the rows it leaves behind empty out (the origin is cleared). ---
+  float arriving = 0.0;
   for (int k = 1; k <= 4; k++) {
-    vec2 sga = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).ga;
-    float v = sga.x * step(abs(fall - float(k)), 0.7);
-    if (v > arriving) { arriving = v; arrivingA = sga.y; }
+    float sg = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).g;
+    arriving = max(arriving, sg * step(abs(fall - float(k)), 0.7));
   }
   run = arriving;
-  float runA = arrivingA;
 
-  // --- Surface tension: fill ONLY concave seams (lap > 0) between merged drops, leaving the
-  // convex domes untouched, so two drops that meet round out into one full, smooth drop. ---
-  float gL = texture(iPrevious, uv - vec2(texel.x, 0.0)).g;
-  float gR = texture(iPrevious, uv + vec2(texel.x, 0.0)).g;
-  float gU = texture(iPrevious, uv + vec2(0.0, texel.y)).g;
-  float gD = texture(iPrevious, uv - vec2(0.0, texel.y)).g;
-  float lap = (gL + gR + gU + gD) - 4.0 * prev.g;
-  run += max(lap, 0.0) * 0.3 * smoothstep(0.15, 0.6, prev.g);
-
-  // --- Spawn new running drops as round domes (brief impulse), each with its own wander phase. ---
-  float spawnPhase;
-  float runner = dropImpulse(gl_FragCoord.xy, 60.0, 2.5, 8.0, 13.0, uDropRate * 1.3, spawnPhase);
-  if (runner > run) { runA = spawnPhase; }
+  // --- Spawn new running drops as round domes (brief impulse), then let them translate. ---
+  float runner = dropImpulse(gl_FragCoord.xy, 60.0, 2.5, 8.0, 13.0, uDropRate * 1.3);
   run = max(run, runner);
   run *= (1.0 - 0.015 * iTimeDelta); // very slow loss so stray/stopped drops finally clear
-  if (run < 0.05) run = 0.0;         // kill faint residue so it doesn't carry phase around
-  runA *= step(0.1, run);            // phase exists ONLY on real drops, so drift stays uniform
-                                     // elsewhere (a screen-wide phase field was shearing the
-                                     // height into horizontal terraces)
+  if (run < 0.05) run = 0.0;         // kill faint residue
 
   // --- Background condensation: a thin fog haze (capped) plus static beads of varied size. ---
   float aspect = iResolution.x / iResolution.y;
@@ -186,7 +164,7 @@ void main() {
   bg = clamp(bg, 0.0, 1.2);
   run = clamp(run, 0.0, 1.5);
   clear = clamp(clear, 0.0, 1.0);
-  fragColor = vec4(bg, run, clear, clamp(runA, 0.0, 1.0));
+  fragColor = vec4(bg, run, clear, 1.0);
 }`;
 
 // --- Image pass: refraction + fog + specular composite over the landscape photo ---
