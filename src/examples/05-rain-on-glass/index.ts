@@ -72,10 +72,12 @@ float dropLayer(vec2 frag, float grid, float tScale, float rMin, float rMax, flo
 }
 
 // A large drop deposited as a brief IMPULSE once per cell cycle, then left free for the sim
-// to slide it down.
-float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density) {
+// to slide it down. Also reports the firing drop's unique seed (oSeed) so the sim can carry a
+// per-drop identity (its lean/wander is keyed on this), giving every drop independent motion.
+float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, float density, out float oSeed) {
   vec2 cellId = floor(frag / grid);
   float result = 0.0;
+  oSeed = 0.0;
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       vec2 cid = cellId + vec2(float(i), float(j));
@@ -90,11 +92,34 @@ float dropImpulse(vec2 frag, float grid, float period, float rMin, float rMax, f
         vec2 d = frag - center;
         d.y *= mix(0.8, 1.25, hash21(cid + cycle * 7.0 + 59.0));
         // smooth dome (no flat plateau) so the drop is round and full, refracting as one clean lens
-        result = max(result, smoothstep(radius, 0.0, length(d)));
+        float blob = smoothstep(radius, 0.0, length(d));
+        if (blob > result) {
+          result = blob;
+          // unique, stable per-drop seed in (0,1]; 0 is reserved for "no drop"
+          oSeed = max(0.02, fract(hash21(cid * 1.7 + cycle * 29.0) + 0.137));
+        }
       }
     }
   }
   return result;
+}
+
+// Fall speed from a drop's water volume (its peak mass): heavier water runs faster, thin water
+// creeps. The curve leaves headroom above a fresh drop's mass so MERGING (which sums water)
+// visibly accelerates the combined drop, and shedding water (mass bleed) slows it down.
+float speedFromMass(float m) {
+  return (0.9 + uGravity * 7.0) * smoothstep(0.1, 1.5, m);
+}
+
+// Per-drop sideways lean, keyed ENTIRELY on the drop's own seed (not on screen position), so no
+// two drops share a trajectory. A fixed random bias plus a slow per-drop wobble make each path
+// wander independently and unpredictably. This is uniform across a single drop (one seed), so it
+// can only translate the drop sideways — never shear/smear it horizontally.
+float leanFromSeed(float seed, float t) {
+  if (seed <= 0.0) return 0.0;
+  float bias = hash21(vec2(seed * 91.7, 4.0)) * 2.0 - 1.0;          // this drop's steady lean
+  float wob = (vnoise(vec2(seed * 53.0, t * 0.45)) - 0.5) * 2.0;    // its own slow wander in time
+  return bias * 0.6 + wob * 0.9;
 }
 
 void main() {
@@ -104,43 +129,57 @@ void main() {
   // Start dry.
   if (iFrame < 1.5) { fragColor = vec4(0.0); return; }
 
-  // Channels: R = background (fog + static beads), G = running drops, B = wet-memory trail.
+  // Channels: R = background (fog + static beads), G = running drop mass, B = wet-memory trail,
+  // A = per-drop seed (a stable identity carried with each drop; 0 = no drop).
   vec4 prev = texture(iPrevious, uv);
   float bg = prev.r;
   float run = prev.g;
   float clear = prev.b;
+  float seed = 0.0;
 
-  // --- Per-column flow + gravity + wind. Every vertical streak runs at its own speed and lean,
-  // and drops accelerate (so they elongate) lower down the glass. CRUCIAL: the speed/drift
-  // fields are LOW-FREQUENCY in x — their wavelength spans many drop-widths — so across any
-  // single drop the gather offset is still effectively uniform. The rigid translate therefore
-  // stays shear-free and the old horizontal smearing cannot return; the variety comes from
-  // *which column* a drop sits in and *when* it spawned, not from per-pixel jitter inside it.
-  float aspect = iResolution.x / iResolution.y;
-  float colSpeed = 0.5 + 1.0 * vnoise(vec2(uv.x * aspect * 2.0, iTime * 0.11));     // streak pace
-  float accel = 0.45 + 0.55 * (1.0 - uv.y);                                         // faster lower down
-  float fall = clamp((1.0 + uGravity * 3.0) * colSpeed * accel, 0.5, 6.0);
-  float gust = (vnoise(vec2(iTime * 0.3, 3.7)) - 0.5) + 0.5 * (vnoise(vec2(iTime * 0.83, 9.1)) - 0.5);
-  float colDrift = (vnoise(vec2(uv.x * aspect * 1.5, iTime * 0.08 + 19.0)) - 0.5) * 1.6;  // streak lean
-  float drift = clamp(uWind * 0.4 + (gust + colDrift) * uWander, -0.7, 0.7);
+  // --- Find the drop sitting directly above this pixel and read its PEAK mass + seed. Scanning
+  // straight up means every pixel of one drop locks onto the SAME drop, so speed and lean below
+  // are identical across that drop: it translates rigidly. Different drops differ because each
+  // owns a different peak mass (-> speed) and seed (-> lean). ---
+  float peak = 0.0;
+  float peakSeed = 0.0;
+  for (int k = 1; k <= 8; k++) {
+    vec4 s = texture(iPrevious, uv + vec2(0.0, float(k)) * texel);
+    if (s.g > peak) { peak = s.g; peakSeed = s.a; }
+  }
+  // Speed is driven by the drop's water volume; lean is the drop's own independent wander.
+  float repSpeed = speedFromMass(peak);
+  float drift = clamp(uWind * 0.4 + leanFromSeed(peakSeed, iTime) * uWander, -0.9, 0.9);
 
-  // --- Translate running drops downward as a RIGID body. Every pixel takes the drop that sat
-  // 'fall' px above it along the SAME (locally-uniform) drift, so each drop keeps its shape and
-  // the rows it leaves behind empty out (the origin is cleared). ---
+  // --- Rigid translate: pull the drop down from 'repSpeed' px above along its OWN lean. Because
+  // repSpeed/drift come from the single drop above (uniform over it), the shape is preserved and
+  // the rows it vacates empty out. No spatial drift field -> no horizontal smearing. ---
   float arriving = 0.0;
-  for (int k = 1; k <= 6; k++) {
-    float sg = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel).g;
-    arriving = max(arriving, sg * step(abs(fall - float(k)), 0.7));
+  float arrSeed = peakSeed;
+  for (int k = 1; k <= 8; k++) {
+    vec4 s = texture(iPrevious, uv + vec2(drift * float(k), float(k)) * texel);
+    float hit = step(abs(repSpeed - float(k)), 0.7) * step(0.04, s.g);
+    if (s.g * hit > arriving) { arriving = s.g * hit; arrSeed = s.a; }
   }
   run = arriving;
+  seed = arrSeed;
 
-  // --- Spawn new running drops as round domes (brief impulse), then let them translate. ---
-  float runner = dropImpulse(gl_FragCoord.xy, 60.0, 2.5, 8.0, 13.0, uDropRate * 1.3);
-  run = max(run, runner);
-  run *= (1.0 - 0.015 * iTimeDelta); // very slow loss so stray/stopped drops finally clear
-  if (run < 0.05) run = 0.0;         // kill faint residue
+  // --- Merge: a moving drop arriving where a DIFFERENT drop already sits gains its water (mass
+  // adds, capped) -> higher peak next frame -> it accelerates, exactly as a real merge does. The
+  // seed test is essential: a drop overlaps its OWN previous body every frame (it is taller than
+  // its per-frame step), so without it a drop would endlessly pump its own mass. Matching seeds
+  // = same drop = no gain; differing seeds = a real merge of two distinct drops. ---
+  if (run > 0.05 && prev.g > 0.05 && abs(seed - prev.a) > 0.03) run = min(run + prev.g * 0.5, 1.7);
+
+  // --- Spawn new running drops as round domes (brief impulse); each gets its own carried seed. ---
+  float spawnSeed;
+  float runner = dropImpulse(gl_FragCoord.xy, 60.0, 2.5, 8.0, 13.0, uDropRate * 1.3, spawnSeed);
+  if (runner > run) { run = runner; seed = spawnSeed; }
+  run *= (1.0 - 0.02 * iTimeDelta); // slow water loss: drops shed mass and slow as they go
+  if (run < 0.05) { run = 0.0; seed = 0.0; } // kill faint residue and release its identity
 
   // --- Background condensation: a thin fog haze (capped) plus static beads of varied size. ---
+  float aspect = iResolution.x / iResolution.y;
   float fog = vnoise(vec2(uv.x * aspect, uv.y) * 5.0 + iTime * 0.03);
   float fogCeil = 0.30 * (0.6 + 0.4 * fog);
   if (bg < fogCeil) bg = min(fogCeil, bg + uFogRate * 0.6 * iTimeDelta);
@@ -163,12 +202,13 @@ void main() {
     bg *= (1.0 - wipe);
     run *= (1.0 - wipe);
     clear *= (1.0 - wipe);
+    if (run < 0.05) { run = 0.0; seed = 0.0; } // wiped-away drop releases its identity too
   }
 
   bg = clamp(bg, 0.0, 1.2);
-  run = clamp(run, 0.0, 1.5);
+  run = clamp(run, 0.0, 1.7);
   clear = clamp(clear, 0.0, 1.0);
-  fragColor = vec4(bg, run, clear, 1.0);
+  fragColor = vec4(bg, run, clear, seed);
 }`;
 
 // --- Image pass: refraction + fog + specular composite over the landscape photo ---
