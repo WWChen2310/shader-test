@@ -52,6 +52,8 @@ export interface ShaderExample {
   description: string;
   supports: ApiTarget[];
   passes: PassDef[];
+  /** Number of ping-pong simulation draws per displayed frame. WebGL2 clamps to 1..4. */
+  feedbackSubsteps?: number;
   uniforms: UniformSchema[];
   textures?: TextureInput[];
   sources: {
