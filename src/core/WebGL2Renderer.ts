@@ -1,6 +1,7 @@
 import type { Renderer, RendererCapabilities, FrameState } from './Renderer';
 import type { ShaderExample, UniformValue } from './ShaderExample';
 import { ShaderCompileError, parseGLSLLog } from './ShaderCompileError';
+import { getFeedbackTiming } from './feedback';
 
 const DEFAULT_VERT = `#version 300 es
 void main() {
@@ -27,6 +28,7 @@ export class WebGL2Renderer implements Renderer {
 
   // Feedback (ping-pong) state — only used when an example declares a `buffer` source.
   private feedback = false;
+  private feedbackSubsteps: number | undefined = 1;
   private simProgram: WebGLProgram | null = null;
   private imageProgram: WebGLProgram | null = null;
   private fbos: [WebGLFramebuffer, WebGLFramebuffer] | null = null;
@@ -59,6 +61,7 @@ export class WebGL2Renderer implements Renderer {
 
     this.imageProgram = this.buildProgram(src.vertex ?? DEFAULT_VERT, src.fragment, 'image');
     this.feedback = !!src.buffer;
+    this.feedbackSubsteps = example.feedbackSubsteps;
 
     if (this.feedback) {
       this.simProgram = this.buildProgram(DEFAULT_VERT, src.buffer!, 'sim');
@@ -174,25 +177,26 @@ export class WebGL2Renderer implements Renderer {
 
     if (this.feedback && this.simProgram) {
       this.ensureBuffers(w, h);
-      const readT = this.bufTex![this.readIdx]!;
-      const writeIdx = 1 - this.readIdx;
+      const timing = getFeedbackTiming(state.timeDelta, this.feedbackSubsteps);
 
-      // --- Simulation pass: write next state into the write buffer ---
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos![writeIdx]!);
-      gl.viewport(0, 0, w, h);
-      gl.useProgram(this.simProgram);
-      this.bindSampler(this.simProgram, 'iPrevious', readT, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      for (let step = 0; step < timing.substeps; step++) {
+        const writeIdx = 1 - this.readIdx;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos![writeIdx]!);
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(this.simProgram);
+        const dtLoc = this.location(this.simProgram, 'iTimeDelta');
+        if (dtLoc) gl.uniform1f(dtLoc, timing.substepDelta);
+        this.bindSampler(this.simProgram, 'iPrevious', this.bufTex![this.readIdx]!, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.readIdx = writeIdx;
+      }
 
-      // --- Image pass: composite the just-written state to the canvas ---
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.imageProgram);
-      this.bindSampler(this.imageProgram, 'iBuffer', this.bufTex![writeIdx]!, 0);
+      this.bindSampler(this.imageProgram, 'iBuffer', this.bufTex![this.readIdx]!, 0);
       this.bindChannels(this.imageProgram, 1); // iChannelN start at unit 1 (iBuffer holds unit 0)
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      this.readIdx = writeIdx;
     } else {
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.imageProgram);
@@ -301,6 +305,7 @@ export class WebGL2Renderer implements Renderer {
     }
     this.passes = [];
     this.feedback = false;
+    this.feedbackSubsteps = 1;
     this.disposeBuffers();
     this.uniformCache.clear();
   }
