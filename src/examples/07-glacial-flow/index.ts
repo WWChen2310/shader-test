@@ -50,10 +50,10 @@ float fbm(vec2 p) {
 vec2 curlNoise(vec2 p, float t) {
   float e = 0.025;
   vec2 drift = vec2(t * 0.071, -t * 0.053);
-  float x0 = fbm(p - vec2(e, 0.0) + drift);
-  float x1 = fbm(p + vec2(e, 0.0) + drift);
-  float y0 = fbm(p - vec2(0.0, e) + drift);
-  float y1 = fbm(p + vec2(0.0, e) + drift);
+  float x0 = vnoise(p - vec2(e, 0.0) + drift);
+  float x1 = vnoise(p + vec2(e, 0.0) + drift);
+  float y0 = vnoise(p - vec2(0.0, e) + drift);
+  float y1 = vnoise(p + vec2(0.0, e) + drift);
   vec2 gradient = vec2(x1 - x0, y1 - y0) / (2.0 * e);
   return vec2(gradient.y, -gradient.x);
 }
@@ -153,7 +153,7 @@ void main() {
     pigment = mix(pigment, injected, brush * 0.16);
   }
 
-  float replenisher = fbm(flowP * 0.83 + vec2(iTime * 0.011, -iTime * 0.007));
+  float replenisher = vnoise(flowP * 0.83 + vec2(iTime * 0.011, -iTime * 0.007));
   float source = smoothstep(0.72, 0.92, replenisher);
   pigment = max(pigment, source * 0.78);
 
@@ -204,7 +204,7 @@ float fbm(vec2 p) {
   float value = 0.0;
   float amplitude = 0.5;
   mat2 turn = mat2(0.82, -0.57, 0.57, 0.82);
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 4; i++) {
     value += amplitude * vnoise(p);
     p = turn * p * 2.01 + vec2(4.7, 8.3);
     amplitude *= 0.5;
@@ -276,18 +276,20 @@ void main() {
     + velocity * 0.24
     + vec2(pressure * 0.045, 0.0);
 
-  float broad = fbm(warpedP * vec2(0.72, 0.9) + vec2(2.4, -1.8));
-  float silk = fbm(warpedP * vec2(1.55, 1.05) + warp.xy * 1.7);
-  float fine = fbm(warpedP * vec2(3.1, 1.28) + vec2(warp.z * 2.0));
+  float broad = warp.x;
+  float silk = mix(warp.y, warp.z, 0.65);
+  float fine = fbm(warpedP * vec2(2.35, 0.95) + warp.xy * 1.35);
   float body = clamp(pigment * 0.72 + broad * 0.46 - 0.12, 0.0, 1.0);
-  float ridge = smoothstep(0.19, 0.025, abs(silk - 0.52));
+  float ridge = smoothstep(0.16, 0.018, abs(silk - 0.52));
   float pearl = smoothstep(0.075, 0.012, abs(fine - 0.56)) * ridge;
-  float violet = smoothstep(0.59, 0.86, broad + (warp.z - 0.5) * 0.48 + pressure * 0.035);
-  violet *= 0.42 + 0.58 * (1.0 - ridge);
+  float violet = smoothstep(0.48, 0.76, broad + (warp.z - 0.5) * 0.55 + pressure * 0.035);
+  float violetBand = smoothstep(0.085, 0.018, abs(warp.x - 0.57));
+  violet = max(violet, violetBand * smoothstep(0.42, 0.7, warp.y) * 0.78);
+  violet *= 0.3 + 0.7 * smoothstep(0.46, 0.72, warp.y);
 
   vec3 color = mixOklab(uColorDeep, uColorIce, body * 0.48 + ridge * 0.46);
-  color = mixOklab(color, uColorViolet, violet * 0.58);
-  color += uColorIce * pearl * 0.16;
+  color = mixOklab(color, uColorViolet, violet * 0.74);
+  color += uColorIce * pearl * 0.25;
   color += uColorIce * ridge * (0.025 + length(velocity) * 0.025);
 
   vec2 vignetteUv = uv * 2.0 - 1.0;
